@@ -1,0 +1,222 @@
+import time
+import sys
+import ctypes
+from pathlib import Path
+import pandas as pd
+import pyautogui
+from pywinauto.application import Application
+from pywinauto.findwindows import find_windows
+
+# ========= SAFETY =========
+pyautogui.FAILSAFE = True
+
+# ===== CONFIG =====
+EXCEL_PATH = Path(r"C:\*****")
+SHEET = "EXP"
+MYOB_TITLE_HINT = "AccountRight"
+ONLY_INVOICE = None
+
+KEY_PAUSE   = 0.12
+STEP_WAIT   = 0.8
+START_DELAY = 3
+
+# ---------- Navigation ----------
+TABS_AFTER_CUSTOMER_TO_INVOICE_NO = 2
+TABS_INVOICE_NO_TO_DATE           = 1
+TABS_DATE_TO_PO                   = 1
+TABS_PO_TO_GRID                   = 1
+
+TABS_SHIP_TO_ITEM     = 3
+TABS_ITEM_TO_PRICE    = 2
+TABS_PRICE_TO_TOTAL   = 2
+TABS_TOTAL_TO_TAX     = 2
+TABS_TAX_TO_NEXT_SHIP = 1
+TABS_AFTER_LAST_TAX_TO_EXIT = 1
+
+REQUIRED_COLS = [
+    "InvoiceNumber","Date","PO No","CustomerCard","IsTaxInclusive",
+    "ItemNumber","Description","ShipQuantity","Price","Total","TaxCode"
+]
+
+# ===== INPUT ENVIRONMENT GUARD =====
+
+def is_capslock_on():
+    return ctypes.WinDLL("User32.dll").GetKeyState(0x14) & 1
+
+def ensure_capslock_off():
+    if is_capslock_on():
+        pyautogui.press('capslock')
+        time.sleep(0.2)
+        print("→ Caps Lock turned OFF")
+
+def get_keyboard_layout():
+    user32 = ctypes.WinDLL('user32', use_last_error=True)
+    thread_id = user32.GetWindowThreadProcessId(user32.GetForegroundWindow(), 0)
+    layout_id = user32.GetKeyboardLayout(thread_id)
+    return hex(layout_id)
+
+def ensure_english_input():
+    layout = get_keyboard_layout()
+    # 0409 = English (US)
+    if "409" not in layout.lower():
+        print("→ Switching to English input")
+        pyautogui.hotkey('win', 'space')
+        time.sleep(0.5)
+
+def ensure_input_environment():
+    ensure_capslock_off()
+    ensure_english_input()
+
+# ===== SPELL WINDOW HANDLER =====
+
+def close_spell_window():
+    try:
+        windows = find_windows(title_re=".*Spelling.*")
+        if windows:
+            spell_app = Application(backend="uia").connect(handle=windows[0])
+            win = spell_app.top_window()
+            win.set_focus()
+            try:
+                win.child_window(title="Ignore", control_type="Button").click_input()
+            except:
+                pyautogui.press("enter")
+            time.sleep(0.5)
+            focus_myob()
+            print("→ Spell window auto-closed")
+    except:
+        pass
+
+# ===== HELPERS =====
+
+def press(key, n=1):
+    for _ in range(n):
+        ensure_input_environment()
+        pyautogui.press(key)
+        time.sleep(KEY_PAUSE)
+        close_spell_window()
+
+def type_text(txt):
+    if txt is None:
+        return
+    ensure_input_environment()
+    pyautogui.typewrite(str(txt), interval=0.01)
+    close_spell_window()
+
+def format_date_strict(val):
+    if hasattr(val, "year"):
+        return f"{val.day:02d}/{val.month:02d}/{val.year:04d}"
+    dt = pd.to_datetime(str(val), dayfirst=True, errors="raise")
+    return f"{dt.day:02d}/{dt.month:02d}/{dt.year:04d}"
+
+def focus_myob():
+    app = Application(backend="uia").connect(title_re=f".*{MYOB_TITLE_HINT}.*")
+    app.top_window().set_focus()
+    return app
+
+def save_invoice():
+    ensure_input_environment()
+    close_spell_window()
+    print("→ Save invoice")
+    pyautogui.hotkey('alt', 'o')
+    time.sleep(1.0)
+    close_spell_window()
+
+# ===== ENTER ONE INVOICE =====
+
+def enter_invoice(inv_no, rows):
+
+    cust     = rows.iloc[0]["CustomerCard"]
+    date_txt = format_date_strict(rows.iloc[0]["Date"])
+
+    type_text(cust)
+    press('enter')
+    time.sleep(STEP_WAIT)
+
+    press('tab', TABS_AFTER_CUSTOMER_TO_INVOICE_NO)
+    type_text(inv_no)
+
+    press('tab', TABS_INVOICE_NO_TO_DATE)
+
+    pyautogui.hotkey('f2')
+    pyautogui.hotkey('ctrl','a')
+    type_text(date_txt)
+
+    press('tab', TABS_DATE_TO_PO)
+
+    po_val = rows.iloc[0].get("PO No", "")
+    if pd.isna(po_val) or str(po_val).strip() == "":
+        press('tab', TABS_PO_TO_GRID)
+    else:
+        type_text(str(po_val).strip())
+        press('tab', TABS_PO_TO_GRID)
+
+    time.sleep(STEP_WAIT)
+
+    for idx, r in rows.reset_index(drop=True).iterrows():
+
+        ship  = r.get("ShipQuantity", "")
+        item  = r.get("ItemNumber", "")
+        price = r.get("Price", "")
+        total = r.get("Total", "")
+        tax   = (r.get("TaxCode") or "EXP")
+
+        type_text(ship)
+        press('tab', TABS_SHIP_TO_ITEM)
+
+        type_text(item)
+        press('tab', TABS_ITEM_TO_PRICE)
+
+        type_text(price)
+        press('tab', TABS_PRICE_TO_TOTAL)
+
+        type_text(total)
+        press('tab', TABS_TOTAL_TO_TAX)
+
+        type_text(tax)
+
+        if idx < len(rows) - 1:
+            press('tab', TABS_TAX_TO_NEXT_SHIP)
+
+    press('tab', TABS_AFTER_LAST_TAX_TO_EXIT)
+    time.sleep(0.5)
+
+    save_invoice()
+
+# ===== MAIN =====
+
+def main():
+
+    assert EXCEL_PATH.exists(), f"File not found: {EXCEL_PATH}"
+    df = pd.read_excel(EXCEL_PATH, sheet_name=SHEET)
+
+    missing = [c for c in REQUIRED_COLS if c not in df.columns]
+    if missing:
+        raise SystemExit(f"Missing columns: {missing}")
+
+    for col in ["ShipQuantity","Price","Total"]:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    if ONLY_INVOICE:
+        df = df[df["InvoiceNumber"].astype(str).str.casefold() == ONLY_INVOICE.casefold()]
+
+    groups = list(df.groupby("InvoiceNumber", sort=False))
+    if not groups:
+        raise SystemExit("No invoices to process.")
+
+    print("Open MYOB and click Customer field.")
+    time.sleep(START_DELAY)
+
+    focus_myob()
+
+    for inv_no, rows in groups:
+        print(f"\n===== ENTERING {inv_no} =====")
+        enter_invoice(str(inv_no), rows)
+        time.sleep(1.0)
+
+    print("\n✅ Finished.")
+
+if __name__ == "__main__":
+    try:
+        main()
+    except pyautogui.FailSafeException:
+        print("\n⛔ Emergency stop triggered.")
